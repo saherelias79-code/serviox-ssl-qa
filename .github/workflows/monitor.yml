@@ -1,0 +1,99 @@
+name: Public HTTPS monitor
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Send a setup mention or check the live site and enable daily checks
+        type: choice
+        options: [preflight, observe]
+        default: preflight
+        required: true
+  schedule:
+    - cron: '17 5 * * *'
+permissions: {}
+concurrency:
+  group: public-https
+  cancel-in-progress: false
+env:
+  BASE: https://raw.githubusercontent.com/saherelias79-code/serviox-ssl-qa/${{ github.sha }}
+  SCRIPT: 'd35f5eebdca284de36683e89c1b9e3fa37a6e074237a91a8586da1146f863529'
+  MODE: ${{ inputs.mode }}
+jobs:
+  observe:
+    if: >-
+      github.repository == 'saherelias79-code/serviox-ssl-qa' &&
+        github.ref == 'refs/heads/main' && github.event.repository.private == false &&
+        (github.event_name == 'schedule' || github.actor == 'saherelias79-code') &&
+        inputs.mode != 'preflight'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    permissions: {}
+    outputs:
+      obs: ${{ steps.measure.outputs.obs }}
+      waiting: ${{ steps.measure.outputs.waiting }}
+    steps:
+      - name: Load pinned monitor
+        run: |
+          curl -fsS --retry 2 --max-time 15 "$BASE/monitor.py" -o monitor.py
+          echo "$SCRIPT  monitor.py" | sha256sum -c -
+      - name: Check the public site after activation
+        id: measure
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == "schedule" ]]; then
+            curl -fsS --retry 2 --max-time 15 "$BASE/evidence.jsonl" -o evidence.jsonl
+            if ! grep -q '[^[:space:]]' evidence.jsonl; then
+              echo 'Waiting for the first manual observe run'
+              echo 'waiting=true' >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+          python3 -I -B monitor.py observe
+  publish:
+    needs: observe
+    if: needs.observe.result == 'success' && needs.observe.outputs.waiting != 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    permissions:
+      contents: write
+    outputs:
+      alerts: ${{ steps.save.outputs.alerts }}
+      commit: ${{ steps.save.outputs.commit }}
+      failed: ${{ steps.save.outputs.failed }}
+    steps:
+      - name: Load pinned monitor
+        run: |
+          curl -fsS --retry 2 --max-time 15 "$BASE/monitor.py" -o monitor.py
+          echo "$SCRIPT  monitor.py" | sha256sum -c -
+      - name: Append validated evidence
+        id: save
+        env:
+          OBS: ${{ needs.observe.outputs.obs }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I -B monitor.py publish
+  alert:
+    needs: [observe, publish]
+    if: >-
+      always() && !cancelled() &&
+        github.repository == 'saherelias79-code/serviox-ssl-qa' &&
+        github.ref == 'refs/heads/main' && github.event.repository.private == false &&
+        (github.event_name == 'schedule' || github.actor == 'saherelias79-code') &&
+        (inputs.mode == 'preflight' || needs.observe.result == 'failure' ||
+         needs.publish.result == 'failure' || needs.publish.outputs.alerts != '')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    permissions:
+      issues: write
+    steps:
+      - name: Load pinned monitor
+        run: |
+          curl -fsS --retry 2 --max-time 15 "$BASE/monitor.py" -o monitor.py
+          echo "$SCRIPT  monitor.py" | sha256sum -c -
+      - name: Mention owner in the monitoring issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ALERTS: ${{ needs.publish.outputs.alerts }}
+          COMMIT: ${{ needs.publish.outputs.commit }}
+        run: python3 -I -B monitor.py notify
+      - name: Mark failed site or DNS checks
+        if: needs.publish.outputs.failed == 'true'
+        run: exit 1
