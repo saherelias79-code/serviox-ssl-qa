@@ -16,7 +16,7 @@ concurrency:
   cancel-in-progress: false
 env:
   BASE: https://raw.githubusercontent.com/saherelias79-code/serviox-ssl-qa/${{ github.sha }}
-  SCRIPT: 'd35f5eebdca284de36683e89c1b9e3fa37a6e074237a91a8586da1146f863529'
+  SCRIPT: '20f0dc0f273fb9f189da8bcb52d3e54535b2892ef31420fca309f04e69022aa2'
   MODE: ${{ inputs.mode }}
 jobs:
   observe:
@@ -57,6 +57,7 @@ jobs:
       contents: write
     outputs:
       alerts: ${{ steps.save.outputs.alerts }}
+      notice_run: ${{ steps.save.outputs.notice_run }}
       commit: ${{ steps.save.outputs.commit }}
       failed: ${{ steps.save.outputs.failed }}
     steps:
@@ -88,12 +89,15 @@ jobs:
         run: |
           curl -fsS --retry 2 --max-time 15 "$BASE/monitor.py" -o monitor.py
           echo "$SCRIPT  monitor.py" | sha256sum -c -
-      - name: Mention owner in the monitoring issue
+      - name: Check delivery and mention owner for a new event
+        id: notice
         env:
           GH_TOKEN: ${{ github.token }}
           ALERTS: ${{ needs.publish.outputs.alerts }}
           COMMIT: ${{ needs.publish.outputs.commit }}
+          NOTICE_RUN: ${{ needs.publish.outputs.notice_run }}
+          FAILED: ${{ needs.publish.outputs.failed }}
         run: python3 -I -B monitor.py notify
-      - name: Mark failed site or DNS checks
-        if: needs.publish.outputs.failed == 'true'
+      - name: Mark newly reported site or DNS failures
+        if: steps.notice.outputs.failed == 'true'
         run: exit 1

@@ -8,3 +8,15 @@ Only www.sxil-d9f7dbea47c2447.dynv6.net is monitored. All results here are publi
 4. A newer certificate of the same key type with a different serial, new fingerprint and later expiry is a **candidate**. A second observation at least a day later is flagged separately. Verify uninterrupted control and provider history, including the absence of manual reissuance. After confirming the first natural renewal, save the evidence, disable the workflow here and request approval before cleanup. Nothing automatically changes the site or certificate.
 
 Daily evidence commits keep the public repository active. Expiry alerts use 30, 14, 7, 3 and 1 day thresholds. GitHub can delay or miss scheduled runs. A gap exceeding 26 hours is flagged on the next observation. If no run starts, this workflow cannot send an alert. The owner should periodically check the history. Keep the repository public and use the standard Linux runner. No third-party Actions, stored credentials or artifacts are needed.
+
+## Repeated failures
+
+Check the run summary and daily evidence for current health. **A green run can record an ongoing outage.** The `ok` field describes HTTPS only. Incomplete DNS checks or a wrong route can produce `partial_dns` with error codes and hashes of available records.
+
+The monitor mentions the owner and marks the workflow failed for a newly reported site or DNS failure. Repeated observations retain the fault codes and reuse the original `notice_run`. The issue job checks for a matching bot mention, including in closed issues, before suppressing another mention and workflow failure. If the latest mention is missing, the next check retries it unless a new event supersedes it. GitHub saving a mention does not prove email delivery. Monitoring job errors still fail the workflow.
+
+A change in the fault code, DNS records or observed certificate, a recovery or a recurrence triggers a fresh review when relevant. Certificate review events, expiry thresholds and observation gaps remain independent triggers. The first detailed fault after the old generic HTTPS error is treated as new because the old evidence cannot establish its cause.
+
+The first observation that passes both HTTPS and DNS establishes the DNS baseline. During setup, a change from the last complete DNS sample is flagged once. After setup, deviations from the baseline remain visible in the daily evidence.
+
+Run `python3 -B -m unittest` for offline checks. After editing `monitor.py`, update its SHA-256 in the workflow.

@@ -46,10 +46,13 @@ def public_socket(addr, timeout, source):
         not ipaddress.ip_address(ip).is_multicast and '%' not in ip for ip in ips),'unsafe_dns')
     # Connect numerically only after filtering the full answer. HTTPS retains
     # the requested hostname for SNI and certificate checks.
+    error = 'connection_failure'
     for ip in ips[:4]:
         try: return socket.create_connection((ip,443),timeout,source)
-        except OSError: pass
-    raise OSError()
+        except TimeoutError: error = 'connection_timeout'
+        except ConnectionRefusedError: error = 'connection_refused'
+        except OSError: error = 'connection_failure'
+    raise Guard(error)
 
 def key_type(der):
     # The local Node distribution parses the public DER in memory.
@@ -76,18 +79,32 @@ def sample():
     require(ctx.check_hostname and ctx.verify_mode==ssl.CERT_REQUIRED,'untrusted_tls')
     conn=http.client.HTTPSConnection(HOST,timeout=12,context=ctx)
     conn._create_connection=public_socket
+    phase = 'tls'
     try:
         conn.connect()
         cert=certificate(conn.sock,HOST)
         require(cert['tls'] in ('TLSv1.2','TLSv1.3'),'old_tls')
+        phase = 'http'
         conn.request('GET','/',headers={'User-Agent':'QA-Certificate-Observer/1'})
         r=conn.getresponse()
-        require(r.status==200,'http_not_200')
+        require(r.status==200,'http_status_'+str(r.status) if 100<=r.status<=599 else 'http_failure')
         require('no-store' in (r.getheader('cache-control') or '').lower(),'unexpected_cache')
         raw=r.read(6*1024*1024+1)
         require(len(raw)<=6*1024*1024,'response_too_large')
         public_body(raw.decode('utf-8'))
         return cert
+    except socket.gaierror:
+        raise Guard('address_resolution_failure')
+    except ssl.SSLCertVerificationError as e:
+        raise Guard('certificate_invalid_'+str(e.verify_code))
+    except ssl.SSLError as e:
+        raise Guard(TLS_ERRORS.get(getattr(e,'reason',None),'tls_failure'))
+    except TimeoutError:
+        raise Guard(phase+'_timeout')
+    except ConnectionError:
+        raise Guard(phase+'_connection_lost')
+    except (http.client.HTTPException, UnicodeDecodeError):
+        raise Guard('http_failure')
     finally:conn.close()
 
 def assess(rows,cert,t):
@@ -133,14 +150,18 @@ const dns = new Resolver({timeout: 1800, tries: 2});
 const host = process.argv[1], challenge = "_acme-challenge."+host;
 async function query(n, method) {
   try { return await dns[method](n); }
-  catch(e){ if (["ENODATA","ENOTFOUND"].includes(e.code)) return []; throw e; }
+  catch(e) {
+    if (["ENODATA","ENOTFOUND"].includes(e.code)) return [];
+    return e.code === "ETIMEOUT" ? "timeout" : "failure";
+  }
 }
 (async () => {
   const [route, delegation, caa] = await Promise.all([
     query(host,"resolveCname"), query(challenge,"resolveCname"),
     query(host.split(".").slice(1).join("."),"resolveCaa")]);
   const txt = delegation.length ? [] : await query(challenge,"resolveTxt");
-  console.log(JSON.stringify({route, delegation, caa, txt:txt.map(row => row.join(""))}));
+  console.log(JSON.stringify({route, delegation, caa,
+    txt:Array.isArray(txt) ? txt.map(row => row.join("")) : txt}));
 })().catch(() => process.exit(1));
 """
 
@@ -148,54 +169,111 @@ def dns_sample():
     raw = subprocess.check_output(['node','-e',DNS_JS,HOST], timeout=14,
                                   stderr=subprocess.DEVNULL, env={'PATH':os.environ['PATH']})
     records = json.loads(raw)
-    route = records.pop('route')
-    require(len(route)==1 and digest(route[0].lower().rstrip('.').encode())==EXPECTED_ROUTE,'wrong_route')
-    records['delegation'] = [x.lower().rstrip('.') for x in records['delegation']]
-    return {k:digest(encode(sorted(v,key=encode))) if v else None for k,v in records.items()}
+    summary = {}
+    for key, values in records.items():
+        if values in ('timeout','failure'):
+            summary[key] = values
+            continue
+        if key in ('route','delegation'):
+            values = [x.lower().rstrip('.') for x in values]
+        if key=='route' and len(values)==1 and digest(values[0].encode())==EXPECTED_ROUTE:
+            continue
+        summary[key] = digest(encode(sorted(values,key=encode))) if values else None
+    return summary
 
+TLS_ERRORS = {
+    'TLSV1_ALERT_UNRECOGNIZED_NAME':'tls_unrecognized_name',
+    'SSLV3_ALERT_HANDSHAKE_FAILURE':'tls_handshake_failure',
+    'TLSV1_ALERT_INTERNAL_ERROR':'tls_internal_error',
+    'UNEXPECTED_EOF_WHILE_READING':'tls_unexpected_eof',
+    'TLSV1_ALERT_PROTOCOL_VERSION':'tls_protocol_version',
+}
 ERRORS = set('wrong_site wrong_san unsafe_dns old_tls wrong_route canonical_or_indexing '
              'unsafe_issuer_or_serial unknown_key_type unsafe_debug_environment untrusted_tls '
              'http_not_200 unexpected_cache response_too_large certificate_invalid '
-             'site_or_tls_failure dns_failure'.split())
+             'connection_failure connection_timeout connection_refused address_resolution_failure '
+             'tls_timeout tls_failure tls_connection_lost http_timeout http_failure http_connection_lost '
+             'site_or_tls_failure dns_failure'.split()) | set(TLS_ERRORS.values())
+
+def public_error(code):
+    return code in ERRORS or re.fullmatch(r'http_status_[1-5][0-9]{2}|certificate_invalid_[0-9]{1,3}', code)
 
 def observation():
     x = {'epoch':int(time.time())}
     for name, fn in [('cert', sample), ('dns',dns_sample)]:
         try:
             x[name] = fn()
-        except ssl.SSLCertVerificationError:
-            x[name] = 'certificate_invalid'
-        except Exception as e:
-            # Never surface exception data from external services.
-            x[name] = str(e) if isinstance(e,Guard) and str(e) in ERRORS else (
-                'dns_failure' if name=='dns' else 'site_or_tls_failure')
+        except Guard as e:
+            require(public_error(str(e)), 'invalid_error')
+            x[name] = str(e)
+        except subprocess.TimeoutExpired:
+            if name!='dns': raise
+            x[name] = 'dns_failure'
     return x
+
+def check_dns(rows, a, dns):
+    if isinstance(dns,str):
+        require(dns in ('dns_failure','wrong_route'),'invalid_error')
+        a['alerts'].append(dns)
+        return
+    fields = {'delegation','txt','caa'}
+    require(set(dns) in (fields, fields | {'route'}) and all(
+        v in (None,'timeout','failure') or re.fullmatch('[a-f0-9]{64}',v)
+        for v in dns.values()), 'invalid_dns')
+    errors = ['dns_'+k+'_'+v for k,v in sorted(dns.items()) if v in ('timeout','failure')]
+    if 'route' in dns and dns['route'] not in ('timeout','failure'):
+        errors.append('wrong_route' if dns['route'] else 'missing_route')
+    if errors:
+        a['partial_dns'] = dns
+        a['alerts'].extend(errors)
+        if rows and 'partial_dns' in rows[-1] and rows[-1]['partial_dns']!=dns:
+            a['alerts'].append('dns_records_changed')
+        return
+    baseline = next((r['dns'] for r in rows if r['ok'] and 'dns' in r),None)
+    previous = next((r['dns'] for r in reversed(rows) if 'dns' in r),None)
+    if baseline is None and previous is not None and dns!=previous:
+        a['alerts'].append('dns_records_changed')
+    if baseline is not None and dns!=baseline:
+        a['alerts'].append('dns_changed_since_baseline')
+    if rows and ('dns' not in rows[-1] or (previous!=dns and dns==baseline)):
+        a['alerts'].append('dns_recovered')
+    a['dns'] = dns
+
+# These events are significant even when another fault persists.
+def one_time(alert):
+    return alert.startswith(('review_', 'expiry_within_')) or alert in {
+        'observation_gap','recovered_after_error','dns_recovered','dns_records_changed',
+        'verify_first_certificate','validity_restored',
+    }
+
+def condition(row):
+    return ([x for x in row['alerts'] if not one_time(x)], row.get('dns'),
+            row.get('partial_dns'), row.get('cert',{}).get('sha256'))
 
 def result(rows, x, run):
     t, cert, dns = x['epoch'], x['cert'], x['dns']
     require(type(t)==int and -30<=time.time()-t<3600,'stale_sample')
     if isinstance(cert,str):
-        require(cert in ERRORS,'invalid_error')
+        require(public_error(cert),'invalid_error')
         a = dict(ok=False,event='failure',alerts=[cert])
     else:
         a = assess(rows,cert,t)
         a['checks'] = ['trusted_tls','exact_san','http_200','expected_site','no_store','canonical','noindex']
-    if isinstance(dns,str):
-        require(dns in ERRORS,'invalid_error')
-        a['alerts'].append(dns)
-    else:
-        require(set(dns)=={'delegation','txt','caa'} and all(
-            v is None or re.fullmatch('[a-f0-9]{64}',v) for v in dns.values()),'invalid_dns')
-        first = next((r['dns'] for r in rows if 'dns' in r),None)
-        if first and dns!=first:
-            a['alerts'].append('dns_changed_since_baseline')
-        elif rows and rows[-1].get('dns')!=dns:
-            a['alerts'].append('dns_recovered')
-        a['dns'] = dns
+    check_dns(rows,a,dns)
     if a['event']=='baseline':
         a['alerts'].append('verify_first_certificate')
     if rows and t-rows[-1]['epoch']>26*3600 and 'observation_gap' not in a['alerts']:
         a['alerts'].append('observation_gap')
+    previous = rows[-1] if rows else {}
+    if (a['ok'] and 'shorter_validity_variant' in previous.get('alerts',[])
+            and 'shorter_validity_variant' not in a['alerts']):
+        a['alerts'].append('validity_restored')
+    if a['alerts'] and (not previous.get('notice_run') or any(map(one_time,a['alerts']))
+                        or condition(previous)!=condition(a)):
+        a['notice_run'] = run
+    elif previous.get('notice_run'):
+        # Retry the latest event until the issue job finds its saved mention.
+        a['notice_run'] = previous['notice_run']
     a.update(epoch=t,utc=utc(t),run=run)
     return a
 
@@ -236,34 +314,81 @@ def publish(run):
     require(re.fullmatch('[a-f0-9]{40}',sha),'invalid_commit')
     print(encode(a).decode())
     output('commit',sha)
-    if a['alerts']:
-        output('alerts',','.join(a['alerts']))
+    with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as f:
+        print('HTTPS checks '+('passed' if a['ok'] else '**failed**')+'.',file=f)
+        print('DNS checks '+('completed' if 'dns' in a else '**failed**')+'.',file=f)
+        if a['alerts']:
+            print('Observed '+', '.join('`'+x+'`' for x in a['alerts'])+'.',file=f)
+        print('[Daily evidence](https://github.com/'+REPO+'/blob/'+sha+'/evidence.jsonl)',file=f)
+    if 'notice_run' in a:
+        notice = a if a['notice_run']==run else next(r for r in reversed(rows) if r['run']==a['notice_run'])
+        output('alerts',','.join(notice['alerts']))
+        output('notice_run',notice['run'])
     if not a['ok'] or 'dns' not in a:
         output('failed','true')
+
+def bot(item):
+    user = item.get('user') or {}
+    return user.get('type')=='Bot' and user.get('login')=='github-actions[bot]'
+
+def monitor_issues(title):
+    page = 1
+    while True:
+        items = api('/issues?state=all&creator=github-actions%5Bbot%5D&per_page=100&page='+str(page))
+        for issue in items:
+            if issue['title']==title and 'pull_request' not in issue and bot(issue):
+                yield issue
+        if len(items)<100:
+            return
+        page += 1
+
+def delivered(issue, prefix, link):
+    def matches(item):
+        body = item.get('body') or ''
+        return bot(item) and body.startswith(prefix) and body.endswith(link)
+    if matches(issue):
+        return True
+    path = '/issues/'+str(int(issue['number']))+'/comments?per_page=100&page='
+    for page in range((issue['comments']+99)//100, 0, -1):
+        if any(matches(c) for c in api(path+str(page))):
+            return True
+    return False
 
 def notify(run):
     title = 'Public HTTPS monitoring'
     alerts = os.getenv('ALERTS','')
     commit = os.getenv('COMMIT','')
+    origin = run
+    prefix = None
     if os.getenv('MODE')=='preflight':
         text = 'Setup test. Please confirm receipt in your notifications. No site check ran.'
     elif not alerts or not commit:
         text = 'The monitoring job failed. Check the run and retry.'
     else:
-        require(re.fullmatch('[a-z0-9_,]+',alerts) and re.fullmatch('[a-f0-9]{40}',commit),'bad_alert')
+        origin = os.environ['NOTICE_RUN']
+        require(re.fullmatch('[a-z0-9_,]+',alerts) and re.fullmatch('[a-f0-9]{40}',commit)
+                and re.fullmatch('[0-9]+/attempts/[0-9]+',origin),'bad_alert')
         text = alerts.replace('_',' ').replace(',',', ') + '. '
+        prefix = '@'+OWNER+' '+text
         text += '[Evidence](https://github.com/'+REPO+'/blob/'+commit+'/evidence.jsonl). '
         text += 'Please review the evidence. Confirm natural renewal independently and approve any cleanup first.'
-    body = '@'+OWNER+' '+text+' [Run](https://github.com/'+REPO+'/actions/runs/'+run+').'
-    issues = api('/issues?state=open&creator=github-actions%5Bbot%5D&per_page=100')
-    current = next((i for i in issues if i['title']==title and 'pull_request' not in i
-        and i['user']['type']=='Bot' and i['user']['login']=='github-actions[bot]'),None)
+    link = ' [Run](https://github.com/'+REPO+'/actions/runs/'+origin+').'
+    body = '@'+OWNER+' '+text+link
+    current = None
+    for issue in monitor_issues(title):
+        if prefix and delivered(issue,prefix,link):
+            print('GitHub already saved this mention. See the daily evidence for current site health.')
+            return
+        if current is None and issue['state']=='open':
+            current = issue
     if current:
         sent = api('/issues/'+str(int(current['number']))+'/comments','POST',{'body':body})
     else:
         sent = api('/issues','POST',{'title':title,'body':body})
     require(sent['body']==body,'mention_not_saved')
     print(sent['html_url'])
+    if os.getenv('FAILED')=='true':
+        output('failed','true')
 
 def main():
     require(os.environ['GITHUB_REPOSITORY']==REPO and os.environ['GITHUB_REF']=='refs/heads/main'
