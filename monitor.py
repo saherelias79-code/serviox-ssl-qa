@@ -181,6 +181,38 @@ def dns_sample():
         summary[key] = digest(encode(sorted(values,key=encode))) if values else None
     return summary
 
+def confirm_empty_caa():
+    # Only for resolver ETIMEOUT. Keep the HTTPS hostname for SNI and
+    # certificate verification. Disable curlrc, inherited credentials and
+    # proxies. Do not follow redirects or surface the response contents.
+    parent = HOST.split('.',1)[1]
+    env = {'PATH':os.environ['PATH']}
+    if os.name=='nt':
+        env['SystemRoot'] = os.environ['SystemRoot']
+    for host, ip, path in (('dns.google','8.8.8.8','resolve'),
+                           ('cloudflare-dns.com','1.1.1.1','dns-query')):
+        try:
+            raw = subprocess.check_output([
+                'curl','-q','--silent','--fail','--max-time','5','--max-filesize','16384',
+                '--resolve',f'{host}:443:{ip}','--header','Accept: application/dns-json',
+                '--write-out','\n%{http_code}',f'https://{host}/{path}?name={parent}&type=257',
+            ], timeout=6, stderr=subprocess.DEVNULL, env=env)
+            body, status = raw.rsplit(b'\n',1)
+            if status!=b'200' or len(body)>16384:
+                return False
+            response = json.loads(body)
+            if (type(response['Status']) is not int or response['Status']!=0
+                    or response['TC'] is not False or response.get('Answer',[])!=[]
+                    or response.get('Additional',[])!=[] or 'Alias' in response):
+                return False
+            question, = response['Question']
+            if (question['type']!=257 or question['name'].lower() not in (parent,parent+'.')
+                    or any(record['type']!=6 for record in response.get('Authority',[]))):
+                return False
+        except (OSError,subprocess.SubprocessError,ValueError,TypeError,KeyError,AttributeError):
+            return False
+    return True
+
 TLS_ERRORS = {
     'TLSV1_ALERT_UNRECOGNIZED_NAME':'tls_unrecognized_name',
     'SSLV3_ALERT_HANDSHAKE_FAILURE':'tls_handshake_failure',
@@ -209,6 +241,12 @@ def observation():
         except subprocess.TimeoutExpired:
             if name!='dns': raise
             x[name] = 'dns_failure'
+    if isinstance(x['dns'],dict) and x['dns'].get('caa')=='timeout':
+        if confirm_empty_caa():
+            x['dns']['caa'] = None
+            x['caa_fallback'] = 'empty_confirmed'
+        else:
+            x['caa_fallback'] = 'unconfirmed'
     return x
 
 def check_dns(rows, a, dns):
@@ -260,6 +298,10 @@ def result(rows, x, run):
         a = assess(rows,cert,t)
         a['checks'] = ['trusted_tls','exact_san','http_200','expected_site','no_store','canonical','noindex']
     check_dns(rows,a,dns)
+    if 'caa_fallback' in x:
+        require(isinstance(dns,dict) and (x['caa_fallback'],dns['caa']) in
+                (('empty_confirmed',None),('unconfirmed','timeout')), 'invalid_fallback')
+        a['caa_fallback'] = x['caa_fallback']
     if a['event']=='baseline':
         a['alerts'].append('verify_first_certificate')
     if rows and t-rows[-1]['epoch']>26*3600 and 'observation_gap' not in a['alerts']:
@@ -317,6 +359,8 @@ def publish(run):
     with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as f:
         print('HTTPS checks '+('passed' if a['ok'] else '**failed**')+'.',file=f)
         print('DNS checks '+('completed' if 'dns' in a else '**failed**')+'.',file=f)
+        if 'caa_fallback' in a:
+            print('After a CAA timeout, HTTPS resolver corroboration was `'+a['caa_fallback']+'`.',file=f)
         if a['alerts']:
             print('Observed '+', '.join('`'+x+'`' for x in a['alerts'])+'.',file=f)
         print('[Daily evidence](https://github.com/'+REPO+'/blob/'+sha+'/evidence.jsonl)',file=f)

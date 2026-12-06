@@ -91,6 +91,56 @@ class ObservationTests(unittest.TestCase):
         self.assertIn('review_candidate_seen_again', again['alerts'])
 
 
+class CAATests(unittest.TestCase):
+    name = monitor.HOST.split('.', 1)[1] + '.'
+
+    def reply(self, **changes):
+        record = dict(Status=0, TC=False, Question=[dict(name=self.name, type=257)])
+        record.update(changes)
+        return monitor.encode(record) + b'\n200'
+
+    def test_two_empty_responses_required(self):
+        answers = [self.reply(), self.reply(Answer=[])]
+        with patch.object(monitor.subprocess, 'check_output', side_effect=answers) as curl:
+            self.assertTrue(monitor.confirm_empty_caa())
+            self.assertEqual(2, curl.call_count)
+            self.assertNotEqual(curl.call_args_list[0].args, curl.call_args_list[1].args)
+
+    def test_disagreement_and_invalid_responses_rejected(self):
+        for invalid in (
+            self.reply(Answer=[dict(type=5)]), self.reply(Answer=[dict(type=257)]),
+            self.reply(Question=[dict(name=monitor.HOST+'.', type=257)]),
+            self.reply(Question=[dict(name=self.name, type=1)]),
+            self.reply(Status=3), self.reply(TC=True), self.reply()[:-3]+b'302',
+            b'invalid\n200', monitor.subprocess.TimeoutExpired('curl', 5),
+        ):
+            with self.subTest(invalid=invalid), patch.object(
+                    monitor.subprocess, 'check_output', side_effect=[self.reply(), invalid]):
+                self.assertFalse(monitor.confirm_empty_caa())
+
+    def observe(self, caa, confirmed):
+        with patch.object(monitor, 'sample', side_effect=monitor.Guard('tls_failure')), \
+                patch.object(monitor, 'dns_sample', return_value=dict(DNS, caa=caa)), \
+                patch.object(monitor, 'confirm_empty_caa', return_value=confirmed) as confirm:
+            observation = monitor.observation()
+            self.assertEqual(int(caa == 'timeout'), confirm.call_count)
+            return observation
+
+    def test_confirmed_fallback_keeps_original_incident(self):
+        prior = monitor.result([], self.observe(None, True), '1/attempts/1')
+        row = monitor.result([prior], self.observe('timeout', True), '2/attempts/1')
+        self.assertEqual('empty_confirmed', row['caa_fallback'])
+        self.assertEqual(prior['dns'], row['dns'])
+        self.assertEqual(prior['notice_run'], row['notice_run'])
+
+    def test_other_results_and_unconfirmed_timeout_preserved(self):
+        for caa in ('failure', 'f'*64):
+            self.assertEqual(caa, self.observe(caa, True)['dns']['caa'])
+        x = self.observe('timeout', False)
+        self.assertEqual('timeout', x['dns']['caa'])
+        self.assertEqual('unconfirmed', x['caa_fallback'])
+
+
 class DeliveryTests(unittest.TestCase):
     def setUp(self):
         self.issues = []

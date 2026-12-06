@@ -16,7 +16,7 @@ concurrency:
   cancel-in-progress: false
 env:
   BASE: https://raw.githubusercontent.com/saherelias79-code/serviox-ssl-qa/${{ github.sha }}
-  SCRIPT: '20f0dc0f273fb9f189da8bcb52d3e54535b2892ef31420fca309f04e69022aa2'
+  SCRIPT: 'a08ca59388f8e61d62d3e3b83716c48cba55619ad119e60800e9c25a104ae849'
   MODE: ${{ inputs.mode }}
 jobs:
   observe:

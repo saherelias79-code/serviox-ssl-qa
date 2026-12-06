@@ -19,4 +19,6 @@ A change in the fault code, DNS records or observed certificate, a recovery or a
 
 The first observation that passes both HTTPS and DNS establishes the DNS baseline. During setup, a change from the last complete DNS sample is flagged once. After setup, deviations from the baseline remain visible in the daily evidence.
 
+Only a CAA resolver timeout triggers a second check of the same public parent name over verified HTTPS. Google and Cloudflare must both return a complete NOERROR response with no answer or alias before the monitor accepts an empty CAA result. Otherwise the timeout remains a fault. The run summary and `caa_fallback` record this check separately so switching between confirmed empty results and ordinary empty results does not trigger alerts.
+
 Run `python3 -B -m unittest` for offline checks. After editing `monitor.py`, update its SHA-256 in the workflow.
