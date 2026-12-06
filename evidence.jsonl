@@ -1,1 +1,2 @@
 {"alerts":["site_or_tls_failure"],"dns":{"caa":null,"delegation":null,"txt":"c81fb32372d9575f6a868ddecc8c1c9192717c4960a6338b1f3e307656662f20"},"epoch":1796503520,"event":"failure","ok":false,"run":"47567242273/attempts/1","utc":"2026-12-05T20:45:20+00:00"}
+{"alerts":["site_or_tls_failure"],"dns":{"caa":null,"delegation":null,"txt":"c81fb32372d9575f6a868ddecc8c1c9192717c4960a6338b1f3e307656662f20"},"epoch":1796567052,"event":"failure","ok":false,"run":"47660619000/attempts/1","utc":"2026-12-06T14:24:12+00:00"}
