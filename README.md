@@ -11,6 +11,8 @@ Daily evidence commits keep the public repository active. Expiry alerts use 30, 
 
 ## Repeated failures
 
+The site has 30 seconds to respond to HTTP. A connection, TLS or HTTP timeout gets up to three attempts in total, with pauses of 3 and 6 seconds. A DNS timeout retries only the DNS check. An invalid certificate or other definite failure is reported immediately. When a retry succeeds, the attempt count appears in the daily evidence and job summary. A recovered timeout does not trigger a mention. Certificate changes, expiry thresholds and independent failures still trigger their usual alerts.
+
 Check the run summary and daily evidence for current health. **A green run can record an ongoing outage.** The `ok` field describes HTTPS only. Incomplete DNS checks or a wrong route can produce `partial_dns` with error codes and hashes of available records.
 
 The monitor mentions the owner and marks the workflow failed for a newly reported site or DNS failure. Repeated observations retain the fault codes and reuse the original `notice_run`. The issue job checks for a matching bot mention, including in closed issues, before suppressing another mention and workflow failure. If the latest mention is missing, the next check retries it unless a new event supersedes it. GitHub saving a mention does not prove email delivery. Monitoring job errors still fail the workflow.

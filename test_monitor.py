@@ -121,9 +121,11 @@ class CAATests(unittest.TestCase):
     def observe(self, caa, confirmed):
         with patch.object(monitor, 'sample', side_effect=monitor.Guard('tls_failure')), \
                 patch.object(monitor, 'dns_sample', return_value=dict(DNS, caa=caa)), \
-                patch.object(monitor, 'confirm_empty_caa', return_value=confirmed) as confirm:
+                patch.object(monitor, 'confirm_empty_caa', return_value=confirmed) as confirm, \
+                patch.object(monitor.time, 'sleep'):
             observation = monitor.observation()
-            self.assertEqual(int(caa == 'timeout'), confirm.call_count)
+            expected = (1 if confirmed else 3) if caa == 'timeout' else 0
+            self.assertEqual(expected, confirm.call_count)
             return observation
 
     def test_confirmed_fallback_keeps_original_incident(self):
@@ -139,6 +141,54 @@ class CAATests(unittest.TestCase):
         x = self.observe('timeout', False)
         self.assertEqual('timeout', x['dns']['caa'])
         self.assertEqual('unconfirmed', x['caa_fallback'])
+
+
+class TimeoutTests(unittest.TestCase):
+    def observe(self, site, dns):
+        with patch.object(monitor, 'sample', side_effect=site) as site_call, \
+                patch.object(monitor, 'dns_sample', side_effect=dns) as dns_call, \
+                patch.object(monitor.time, 'sleep') as sleep:
+            obs = monitor.observation()
+        return obs, site_call.call_count, dns_call.call_count, sleep.call_count
+
+    def test_http_timeout_then_success_is_evidence_only(self):
+        with patch.object(monitor.time, 'time', return_value=NOW):
+            prior = monitor.result([], dict(epoch=NOW, cert=CERT, dns=DNS), '1/attempts/1')
+            obs, site, dns, pauses = self.observe(
+                [monitor.Guard('http_timeout'), monitor.Guard('tls_timeout'), CERT], [DNS])
+            row = monitor.result([prior], obs, '2/attempts/1')
+        self.assertEqual((3, 1, 2), (site, dns, pauses))
+        self.assertEqual({'https': 3}, row['attempts'])
+        self.assertEqual([], row['alerts'])
+        self.assertEqual(prior['notice_run'], row['notice_run'])
+
+    def test_three_timeouts_are_one_incident_across_days(self):
+        rows = []
+        for i in range(2):
+            with patch.object(monitor.time, 'time', return_value=NOW+i*monitor.DAY):
+                obs, site, dns, pauses = self.observe([monitor.Guard('http_timeout')]*3, [DNS])
+                rows.append(monitor.result(rows, obs, f'{i+1}/attempts/1'))
+            self.assertEqual((3, 1, 2), (site, dns, pauses))
+            self.assertEqual(['http_timeout'], rows[-1]['alerts'])
+        self.assertEqual(rows[0]['notice_run'], rows[1]['notice_run'])
+
+    def test_bad_certificate_after_timeout_is_reported_immediately(self):
+        obs, site, dns, pauses = self.observe(
+            [monitor.Guard('connection_timeout'), monitor.Guard('certificate_invalid_10')], [DNS])
+        self.assertEqual('certificate_invalid_10', obs['cert'])
+        self.assertEqual((2, 1, 1), (site, dns, pauses))
+
+    def test_dns_timeout_retries_only_dns(self):
+        obs, site, dns, pauses = self.observe([CERT], [dict(DNS, txt='timeout'), DNS])
+        self.assertEqual(DNS, obs['dns'])
+        self.assertEqual({'dns': 2}, obs['attempts'])
+        self.assertEqual((1, 2, 1), (site, dns, pauses))
+
+    def test_independent_dns_failure_cannot_be_hidden_by_retry(self):
+        partial = dict(DNS, txt='timeout', route=None)
+        obs, site, dns, pauses = self.observe([CERT], [partial])
+        self.assertEqual(partial, obs['dns'])
+        self.assertEqual((1, 1, 0), (site, dns, pauses))
 
 
 class DeliveryTests(unittest.TestCase):

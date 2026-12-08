@@ -16,7 +16,7 @@ concurrency:
   cancel-in-progress: false
 env:
   BASE: https://raw.githubusercontent.com/saherelias79-code/serviox-ssl-qa/${{ github.sha }}
-  SCRIPT: 'a08ca59388f8e61d62d3e3b83716c48cba55619ad119e60800e9c25a104ae849'
+  SCRIPT: '4b7b3e53b06ec40f4b172d5c2e7ed0e92ecf313070beeeae1c93e7e4d776971b'
   MODE: ${{ inputs.mode }}
 jobs:
   observe:
@@ -26,7 +26,7 @@ jobs:
         (github.event_name == 'schedule' || github.actor == 'saherelias79-code') &&
         inputs.mode != 'preflight'
     runs-on: ubuntu-24.04
-    timeout-minutes: 3
+    timeout-minutes: 8
     permissions: {}
     outputs:
       obs: ${{ steps.measure.outputs.obs }}

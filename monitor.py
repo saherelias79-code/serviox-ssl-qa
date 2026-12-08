@@ -6,6 +6,8 @@ from datetime import datetime, timezone
 from html.parser import HTMLParser
 
 DAY = 86400
+HTTP_TIMEOUT_SECONDS = 30
+TIMEOUT_RETRY_DELAYS = (3, 6)
 
 def require(ok, reason):
     if not ok: raise Guard(reason)
@@ -85,6 +87,7 @@ def sample():
         cert=certificate(conn.sock,HOST)
         require(cert['tls'] in ('TLSv1.2','TLSv1.3'),'old_tls')
         phase = 'http'
+        conn.sock.settimeout(HTTP_TIMEOUT_SECONDS)
         conn.request('GET','/',headers={'User-Agent':'QA-Certificate-Observer/1'})
         r=conn.getresponse()
         require(r.status==200,'http_status_'+str(r.status) if 100<=r.status<=599 else 'http_failure')
@@ -230,23 +233,43 @@ ERRORS = set('wrong_site wrong_san unsafe_dns old_tls wrong_route canonical_or_i
 def public_error(code):
     return code in ERRORS or re.fullmatch(r'http_status_[1-5][0-9]{2}|certificate_invalid_[0-9]{1,3}', code)
 
-def observation():
-    x = {'epoch':int(time.time())}
-    for name, fn in [('cert', sample), ('dns',dns_sample)]:
-        try:
-            x[name] = fn()
-        except Guard as e:
-            require(public_error(str(e)), 'invalid_error')
-            x[name] = str(e)
-        except subprocess.TimeoutExpired:
-            if name!='dns': raise
-            x[name] = 'dns_failure'
-    if isinstance(x['dns'],dict) and x['dns'].get('caa')=='timeout':
+def https_probe():
+    try:
+        return {'cert': sample()}, False
+    except Guard as error:
+        code = str(error)
+        require(public_error(code), 'invalid_error')
+        return {'cert': code}, code in ('connection_timeout', 'tls_timeout', 'http_timeout')
+
+def dns_probe():
+    try:
+        dns = dns_sample()
+    except subprocess.TimeoutExpired:
+        return {'dns': 'dns_failure'}, True
+    result = {'dns': dns}
+    if dns.get('caa') == 'timeout':
         if confirm_empty_caa():
-            x['dns']['caa'] = None
-            x['caa_fallback'] = 'empty_confirmed'
+            dns['caa'] = None
+            result['caa_fallback'] = 'empty_confirmed'
         else:
-            x['caa_fallback'] = 'unconfirmed'
+            result['caa_fallback'] = 'unconfirmed'
+    # Keep an observed wrong route or resolver failure even if another
+    # record type timed out during the same DNS observation.
+    retry = ('timeout' in dns.values() and 'failure' not in dns.values()
+             and ('route' not in dns or dns['route'] == 'timeout'))
+    return result, retry
+
+def observation():
+    x = {'epoch': int(time.time())}
+    for name, probe in [('https', https_probe), ('dns', dns_probe)]:
+        fields, timed_out = probe()
+        for attempt, delay in enumerate(TIMEOUT_RETRY_DELAYS, start=2):
+            if not timed_out:
+                break
+            time.sleep(delay)
+            fields, timed_out = probe()
+            x.setdefault('attempts', {})[name] = attempt
+        x.update(fields)
     return x
 
 def check_dns(rows, a, dns):
@@ -298,6 +321,12 @@ def result(rows, x, run):
         a = assess(rows,cert,t)
         a['checks'] = ['trusted_tls','exact_san','http_200','expected_site','no_store','canonical','noindex']
     check_dns(rows,a,dns)
+    if 'attempts' in x:
+        attempts = x['attempts']
+        require(isinstance(attempts, dict) and attempts and set(attempts) <= {'https','dns'}
+                and all(type(n) is int and 2 <= n <= 1+len(TIMEOUT_RETRY_DELAYS)
+                        for n in attempts.values()), 'invalid_attempts')
+        a['attempts'] = attempts
     if 'caa_fallback' in x:
         require(isinstance(dns,dict) and (x['caa_fallback'],dns['caa']) in
                 (('empty_confirmed',None),('unconfirmed','timeout')), 'invalid_fallback')
@@ -359,6 +388,8 @@ def publish(run):
     with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as f:
         print('HTTPS checks '+('passed' if a['ok'] else '**failed**')+'.',file=f)
         print('DNS checks '+('completed' if 'dns' in a else '**failed**')+'.',file=f)
+        for probe, count in a.get('attempts', {}).items():
+            print(f'{probe.upper()} took {count} attempts after a timeout.', file=f)
         if 'caa_fallback' in a:
             print('After a CAA timeout, HTTPS resolver corroboration was `'+a['caa_fallback']+'`.',file=f)
         if a['alerts']:
